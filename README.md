@@ -42,6 +42,129 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xinxinxiaochenchen/cpa-check
 --help                      查看帮助
 ```
 
+## 部署后必须完成的配置与验证
+
+一键安装成功后通常已经写好配置，无需在网页中填写密钥。下面以安装目录 `/opt/cpa-check` 为例；自定义安装路径或端口时替换对应值。所有命令都在部署 cpa-check 的服务器执行。
+
+### 1. 确认连接的是正确的 CPAMP
+
+先在 CPAMP 后台确认能看到 CPA 凭证，并能刷新账号额度。cpa-check 使用 **CPAMP 管理服务地址和管理员密钥**，不是 CPA 推理接口地址，也不是给模型调用使用的 API Key。无需在 CPA 中新增模型调用 Key。
+
+| 部署情况 | `CPAMP_BASE_URL` 填写示例 |
+| --- | --- |
+| 同机，CPAMP 映射宿主机 18317 | `http://127.0.0.1:18317` |
+| 同机，CPAMP 映射了其他端口 | `http://127.0.0.1:实际端口` |
+| CPAMP 在另一台服务器 | `https://cpamp.example.com` 或可达的服务 IP 与端口 |
+
+不要填写 cpa-check 自己的地址、`/v0/management`、`/accounts` 或 `/#/...`。`127.0.0.1` 指部署 cpa-check 的机器；跨机器连接时，CPAMP 的管理服务须允许该机器访问，其反向代理也须转发 `/v0/management/`。默认 Compose 使用 host 网络，不能直接使用另一个 Docker bridge 网络中的容器名。
+
+查看容器映射端口及挂载路径（将容器名换成你的 CPAMP 容器名）：
+
+```bash
+docker ps --format 'table {{.Names}}\t{{.Ports}}'
+docker inspect cpa-manager-plus --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}'
+```
+
+### 2. 设置管理员密钥文件
+
+同机部署优先使用 CPAMP 现有的 `admin.key`。`CPAMP_ADMIN_KEY_FILE` 必须填写 **cpa-check 宿主机上的真实文件路径**，不是 CPAMP 容器内路径，也不是密钥文本。Docker 会自动将它挂载到看板容器的 `/run/secrets/cpamp_admin_key`。
+
+跨机器部署或只有管理员密钥文本时，可以在本机创建专用文件。下面命令交互输入，不会把密钥直接写入命令历史：
+
+```bash
+cd /opt/cpa-check
+install -d -m 700 secrets
+(umask 077; read -rsp 'CPAMP 管理员密钥: ' cpamp_key; printf '\n'; printf '%s\n' "$cpamp_key" > secrets/cpamp-admin.key)
+chmod 600 secrets/cpamp-admin.key
+```
+
+随后将 `.env` 中的 `CPAMP_ADMIN_KEY_FILE` 设置为 `/opt/cpa-check/secrets/cpamp-admin.key`。不要覆盖 CPAMP 自己的密钥文件。CPAMP 更换密钥后，同步更新这份本地副本并重建看板容器；直接挂载原文件时，若 CPAMP 通过替换文件轮换密钥，也应重建容器刷新挂载。
+
+### 3. 检查并应用 `.env`
+
+编辑 `/opt/cpa-check/.env`，例如：
+
+```dotenv
+CPAMP_BASE_URL='http://127.0.0.1:18317'
+CPAMP_ADMIN_KEY_FILE='/opt/cpa-check/secrets/cpamp-admin.key'
+HOST='0.0.0.0'
+PORT='18318'
+CACHE_TTL_MS='1500'
+CPAMP_TIMEOUT_MS='8000'
+```
+
+示例中的密钥文件必须先创建；如果安装器已发现 CPAMP 原文件，保留自动生成的路径即可。`HOST=0.0.0.0` 允许从服务器 IP 访问；只有同机反向代理需要访问时可改为 `127.0.0.1`。上游较慢可将 `CPAMP_TIMEOUT_MS` 调至 `15000`；这不会改变前端每 5 秒的刷新选项。
+
+修改后执行：
+
+```bash
+cd /opt/cpa-check
+chmod 600 .env
+docker compose --project-name cpa-check config --quiet
+docker compose --project-name cpa-check run --rm --no-deps --entrypoint node cpa-check scripts/check.mjs
+docker compose --project-name cpa-check up -d --force-recreate --wait
+```
+
+仅执行 `docker compose restart` 不会应用新的环境变量。这里的命令用于已有镜像的配置变更；源码升级使用下文的更新命令。
+
+### 4. 配置访问地址或域名
+
+直接访问：在云安全组和服务器防火墙中允许所选 TCP 端口（默认 18318），然后打开 `http://服务器IP:18318`。不要为访问看板额外开放 CPAMP 管理端口。
+
+使用域名：将域名 DNS 指向服务器，在 Nginx、1Panel 或其他反向代理中新增站点，代理目标填 `http://127.0.0.1:18318`，关闭页面和 `/api/` 缓存，并配置 HTTPS 证书。下面是同机 Nginx 的代理段，放入已有域名站点的 `server` 中；证书和监听端口按你的站点配置：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18318;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_cache off;
+    proxy_read_timeout 60s;
+}
+```
+
+如果反向代理运行在 Docker bridge 网络内，它自己的 `127.0.0.1` 不是宿主机；使用代理能访问的宿主机地址，并保证 cpa-check 监听该地址。建议使用独立域名根路径，当前前端资源和 API 使用绝对路径，不支持直接挂在 `/cpa-check/` 子路径下。
+
+看板默认没有登录页，只展示脱敏数据。需要访问密码时，在反向代理中设置访问认证即可；CPAMP 管理员密钥只配置在服务端。
+
+### 5. 验证额度与费用
+
+```bash
+cd /opt/cpa-check
+docker compose --project-name cpa-check ps
+curl -fsS http://127.0.0.1:18318/api/health
+curl -fsS 'http://127.0.0.1:18318/api/quotas?fresh=1'
+```
+
+健康接口应有 `ok: true`、`upstream_ok: true`；额度接口应有账号列表和 `warnings: []`。Docker 的 `healthy` 只表示看板 HTTP 服务正常，仍需检查 `upstream_ok` 是否为真。如果将 HOST 绑定为特定 IP，请用该 IP 检查。
+
+打开网页后，选同一个账号，与 CPAMP 刚刷新后的 5h / 周百分比对比。禁用账号仍会读取当前额度，但不计入顶部汇总。CPAMP 的历史总费用不是周期已用费用；账号卡片中的预估总额也不是预计剩余，看板预计剩余 = 预估总额 − 当前周期已用。
+
+美元费用依赖 CPAMP 的请求监控和模型价格数据：确认 CPAMP 的账号历史和周期用量查询已有记录。没有请求、监控记录不完整或不能可靠估算时显示 `—`，不是固定美元额度，也不需要在 cpa-check 中手工填写账号预算。
+
+### 常见问题
+
+| 现象 | 检查与处理 |
+| --- | --- |
+| 网页打不开，但本机 curl 正常 | 检查 HOST、云安全组、防火墙、域名解析及代理目标；确认访问的是 PORT 指定端口 |
+| 端口被占用 | 在 `.env` 修改 PORT 后重新创建容器，或安装时传 `--port 18328` |
+| 找不到密钥文件 / 挂载失败 | 检查宿主机绝对路径、文件存在且非空；不要把容器内路径填到 `.env` |
+| `upstream_unavailable` | 检查 CPAMP 地址、管理员密钥、网络及超时；先运行 `scripts/check.mjs` 预检查 |
+| `quota_live_unavailable` | 在 CPAMP 对同一账号手动刷新额度；排查凭证失效、供应商 401/403/429 或 CPA 的外网代理。看板退避至少 30 秒，历史记录不代表最新额度 |
+| `quota_snapshots_unavailable` / `quota_headers_unavailable` | 检查 CPAMP 是否提供对应接口、反向代理是否转发管理路径，必要时升级 CPAMP |
+| `account_history_unavailable` / `window_usage_unavailable` | 检查 CPAMP 的请求监控、存储服务和对应查询接口；缺失记录无法从看板恢复 |
+| 顶部没有 5h | 至少一个可用账号只有周额度，或没有可用账号；只有全部可用账号都有 5h 时才显示汇总 |
+| 百分比更新但金额为 `—` | 该周期尚无可查询用量，或额度观测与费用时间不匹配；在 CPAMP 检查相同周期，勿与历史总费用对比 |
+| 改了配置仍未生效 | 执行 `up -d --force-recreate`，确认命令在正确的安装目录，项目名为 `cpa-check` |
+
+查看最近日志：
+
+```bash
+cd /opt/cpa-check
+docker compose --project-name cpa-check logs --tail=100 cpa-check
+```
+
 ## 与 CPA / CPAMP 的连接关系
 
 ```text
@@ -62,7 +185,7 @@ cpa-check 不需要读取 CPA 的配置、凭证目录或数据库。**仅部署
 
 所有 POST 都用于只读查询。`api-call` 的目标固定为 `GET https://chatgpt.com/backend-api/wham/usage`，与 CPAMP 账号额度刷新一致；不会发送模型推理、启用账号或消耗重置次数。禁用账号也查询额度，但不计入顶部可用额度汇总。
 
-当前额度查询按凭证缓存 5 秒，最多并发 4 个；失败后退避 30 秒并标记历史数据，避免把旧记录当成最新额度。多个访问者共享查询缓存，关闭页面后不会后台持续查询。百分比按额度字段的观测时间合并，美元统计使用对应当前周期的用量；同周期存在可靠历史边界时沿用 CPAMP 保存的实际周期起点。没有当前额度时才回退到历史记录。
+当前额度查询按凭证缓存 5 秒，最多并发 4 个；失败后退避 30 秒并标记历史数据，避免把旧记录当成最新额度。多个访问者共享查询缓存。页面关闭后前端停止轮询，但 Docker 默认每 30 秒访问健康接口，也会触发到期数据刷新。百分比按额度字段的观测时间合并，美元统计使用对应当前周期的用量；同周期存在可靠历史边界时沿用 CPAMP 保存的实际周期起点。没有当前额度时才回退到历史记录。
 
 安装器检查 CPAMP 存储查询接口；个别账号额度查询失败不会阻止部署，页面会提示部分额度不可用。旧版 CPAMP 缺少存储查询接口时，请先升级 CPAMP。
 
@@ -115,7 +238,18 @@ npm start
 bash /opt/cpa-check/install.sh
 ```
 
-更新保留 `.env`，显式选项覆盖已有配置，并在安装目录的 `backups/` 中保存上一版备份。构建与接口预检查完成后才重建看板容器。
+更新保留 `.env`，显式选项覆盖已有配置，并在安装目录的 `backups/` 中保存上一版备份。构建与接口预检查完成后才重建看板容器。自定义目录时运行该目录下的 `install.sh`。
+
+手动 Git / Compose 部署则在仓库目录更新（本地有源码修改时先处理修改）：
+
+```bash
+git pull --ff-only
+docker compose --project-name cpa-check build
+docker compose --project-name cpa-check run --rm --no-deps --entrypoint node cpa-check scripts/check.mjs
+docker compose --project-name cpa-check up -d --wait
+```
+
+更新后再次检查 `/api/health` 并刷新浏览器。`--ref v1.0.0` 指向早期版本，不包含后续额度同步修复；需要当前修复请使用默认 `main`。
 
 ```bash
 cd /opt/cpa-check
