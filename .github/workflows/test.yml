@@ -1,0 +1,32 @@
+name: Test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --test
+      - run: bash -n install.sh
+      - run: python3 -m py_compile scripts/discover.py
+  docker:
+    runs-on: ubuntu-latest
+    env:
+      CPAMP_ADMIN_KEY_FILE: /tmp/cpa-check-ci.key
+      HOST: 127.0.0.1
+      PORT: "19328"
+    steps:
+      - uses: actions/checkout@v4
+      - run: printf '%s\n' 'ci-fixture-key' > /tmp/cpa-check-ci.key
+      - run: docker compose --project-name cpa-check-ci config --quiet
+      - run: docker compose --project-name cpa-check-ci up -d --build --wait --wait-timeout 90
+      - run: curl --fail http://127.0.0.1:19328/ > /dev/null
+      - if: always()
+        run: docker compose --project-name cpa-check-ci down

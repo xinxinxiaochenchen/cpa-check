@@ -1,0 +1,17 @@
+.git
+.github
+.env
+.env.*
+secrets
+backups
+node_modules
+test
+*.log
+*.key
+*.pem
+*.db*
+*.sqlite*
+.cpa-check-install
+.install-lock
+__pycache__
+*.pyc

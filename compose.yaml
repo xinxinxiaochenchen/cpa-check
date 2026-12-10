@@ -1,0 +1,28 @@
+services:
+  cpa-check:
+    image: ${CPA_CHECK_IMAGE:-cpa-check:local}
+    build: .
+    restart: unless-stopped
+    # Linux: reach a CPAMP port published on the host, including 127.0.0.1.
+    network_mode: host
+    environment:
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-18318}
+      CPAMP_BASE_URL: ${CPAMP_BASE_URL:-http://127.0.0.1:18317}
+      CPAMP_ADMIN_KEY_FILE: /run/secrets/cpamp_admin_key
+      CACHE_TTL_MS: ${CACHE_TTL_MS:-1500}
+      CPAMP_TIMEOUT_MS: ${CPAMP_TIMEOUT_MS:-8000}
+      MASK_ACCOUNTS: "true"
+    volumes:
+      - type: bind
+        source: ${CPAMP_ADMIN_KEY_FILE:?Set CPAMP_ADMIN_KEY_FILE to an existing host file}
+        target: /run/secrets/cpamp_admin_key
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    pids_limit: 64
+    mem_limit: 256m

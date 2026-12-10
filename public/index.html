@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>凭证额度看板 · 只读</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v4"></path>
+            <path d="M12 17v4"></path>
+            <path d="M4.93 4.93l2.83 2.83"></path>
+            <path d="M16.24 16.24l2.83 2.83"></path>
+            <path d="M3 12h4"></path>
+            <path d="M17 12h4"></path>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>凭证额度看板</h1>
+            <span class="badge-readonly">只读</span>
+          </div>
+          <p class="brand-sub">实时追踪可用凭证余量与周期费用估算</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="sync-pill" id="sync-pill">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="connection">连接中</span>
+          <span class="sync-sep" aria-hidden="true">·</span>
+          <time id="updated">—</time>
+        </div>
+        <button id="refresh" class="btn-refresh" type="button" aria-label="刷新额度数据">
+          <svg class="refresh-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"></path>
+            <path d="M13.5 2.75v2.75h-2.75"></path>
+          </svg>
+          <span>刷新</span>
+        </button>
+      </div>
+    </header>
+
+    <section class="overview mode-bar without-five-hour" aria-label="额度概览">
+      <div class="kpi kpi-summary">
+        <div class="kpi-main">
+          <div class="kpi-head">
+            <div class="kpi-label-group">
+              <span class="kpi-label">可用凭证</span>
+              <span class="kpi-sub-tag">在线占比</span>
+            </div>
+            <div class="kpi-ratio">
+              <strong class="kpi-value is-good" id="available">—</strong>
+              <span class="kpi-denom">/ <span id="total">—</span></span>
+            </div>
+          </div>
+          <div class="progress-track kpi-summary-track" id="available-track">
+            <progress class="progress-el" id="available-bar" max="100" value="0" aria-label="可用凭证占比"></progress>
+          </div>
+        </div>
+        <div class="kpi-summary-foot">
+          <span class="summary-stat"><span>凭证总数</span><strong id="summary-total">—</strong></span>
+          <span class="summary-stat"><span>异常 / 禁用</span><strong id="summary-abnormal">—</strong></span>
+        </div>
+      </div>
+
+      <div class="kpi kpi-quota" id="kpi-five-hour" hidden>
+        <div class="kpi-main">
+          <div class="kpi-head">
+            <div class="kpi-label-group">
+              <span class="kpi-label">5h 额度</span>
+              <span class="kpi-sub-tag">可用合计</span>
+            </div>
+            <strong class="kpi-value" id="five-hour">—</strong>
+          </div>
+          <div class="progress-track kpi-progress" id="five-hour-track">
+            <progress class="progress-el" id="five-hour-bar" max="100" value="0" aria-label="5h 平均剩余额度"></progress>
+          </div>
+        </div>
+        <div class="kpi-ring is-empty" id="five-hour-ring">
+          <svg class="ring-svg" viewBox="0 0 60 60" role="img" aria-label="5h 平均剩余额度">
+            <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+            <circle class="ring-arc" id="five-hour-ring-arc" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8" transform="rotate(-90 30 30)"></circle>
+          </svg>
+          <span class="ring-text" id="five-hour-ring-text">—</span>
+        </div>
+        <div class="kpi-dollars" id="five-hour-dollars"></div>
+      </div>
+
+      <div class="kpi kpi-quota" id="kpi-weekly">
+        <div class="kpi-main">
+          <div class="kpi-head">
+            <div class="kpi-label-group">
+              <span class="kpi-label">7d 额度</span>
+              <span class="kpi-sub-tag">可用合计</span>
+            </div>
+            <strong class="kpi-value" id="weekly">—</strong>
+          </div>
+          <div class="progress-track kpi-progress" id="weekly-track">
+            <progress class="progress-el" id="weekly-bar" max="100" value="0" aria-label="7d 平均剩余额度"></progress>
+          </div>
+        </div>
+        <div class="kpi-ring is-empty" id="weekly-ring">
+          <svg class="ring-svg" viewBox="0 0 60 60" role="img" aria-label="7d 平均剩余额度">
+            <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+            <circle class="ring-arc" id="weekly-ring-arc" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8" transform="rotate(-90 30 30)"></circle>
+          </svg>
+          <span class="ring-text" id="weekly-ring-text">—</span>
+        </div>
+        <div class="kpi-dollars" id="weekly-dollars"></div>
+      </div>
+    </section>
+
+    <section class="toolbar" aria-label="筛选与排序">
+      <div class="segmented" role="group" aria-label="凭证状态筛选">
+        <button class="seg-btn active" type="button" data-filter="all" aria-pressed="true">全部 <span class="seg-count" id="count-all">0</span></button>
+        <button class="seg-btn" type="button" data-filter="available" aria-pressed="false">可用 <span class="seg-count" id="count-available">0</span></button>
+        <button class="seg-btn" type="button" data-filter="abnormal" aria-pressed="false">异常 <span class="seg-count" id="count-abnormal">0</span></button>
+      </div>
+      <div class="toolbar-controls">
+        <div class="field">
+          <span>视图</span>
+          <div class="segmented segmented-compact" role="group" aria-label="概览展示方式">
+            <button class="seg-btn active" type="button" data-overview-mode="bar" aria-pressed="true">条形</button>
+            <button class="seg-btn" type="button" data-overview-mode="ring" aria-pressed="false">环形</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>排序</span>
+          <select id="sort">
+            <option value="default">默认顺序</option>
+            <option value="five-hour">5h 剩余从低到高</option>
+            <option value="weekly">7d 剩余从低到高</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>自动刷新</span>
+          <select id="auto-refresh">
+            <option value="5" selected>每 5 秒</option>
+            <option value="0">关闭</option>
+            <option value="30">每 30 秒</option>
+            <option value="60">每 60 秒</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
+    <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+
+    <section id="cards" class="cards" aria-label="凭证额度列表">
+      <div class="card skeleton" aria-hidden="true"><div class="sk-line w-55"></div><div class="sk-bar"></div><div class="sk-bar"></div><div class="sk-foot"></div></div>
+      <div class="card skeleton" aria-hidden="true"><div class="sk-line w-55"></div><div class="sk-bar"></div><div class="sk-bar"></div><div class="sk-foot"></div></div>
+      <div class="card skeleton" aria-hidden="true"><div class="sk-line w-55"></div><div class="sk-bar"></div><div class="sk-bar"></div><div class="sk-foot"></div></div>
+    </section>
+
+    <footer class="footer">只读视图 · 仅展示 CPAMP 已有额度记录 · 账号已脱敏</footer>
+  </main>
+</body>
+</html>

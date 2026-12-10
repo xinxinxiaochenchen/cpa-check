@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+secrets/
+backups/
+node_modules/
+*.log
+*.key
+*.pem
+*.sqlite*
+*.db*
+coverage/
+.cpa-check-install
+.install-lock/
+.DS_Store
+__pycache__/
+*.pyc
