@@ -4,6 +4,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 // This is the complete upstream surface. Paths and methods never come from HTTP input.
 const ENDPOINTS = Object.freeze({
   files: ['GET', '/v0/management/auth-files'],
+  headers: ['GET', '/v0/management/monitoring/header-snapshots'],
   snapshots: ['POST', '/v0/management/quota-snapshots/query'],
   history: ['POST', '/v0/management/monitoring/account-history'],
   usage: ['POST', '/v0/management/monitoring/account-window-usage'],
@@ -59,11 +60,11 @@ function normalizeWindow(raw, source) {
   const remaining = number(raw.remaining_percent);
   const currentCycle = raw.current_cycle && typeof raw.current_cycle === 'object' ? raw.current_cycle : null;
   return {
-    ...raw, used_percent: used === null ? (remaining === null ? null : clamp(100 - remaining)) : clamp(used),
+    ...raw, used_percent: used === null ? null : clamp(used),
     window_kind: String(raw.window_kind || ({ 'five-hour': 'five_hour', primary: 'five_hour', secondary: 'weekly', weekly: 'weekly', monthly: 'monthly' })[raw.provider_window_id] || 'unknown').toLowerCase().replaceAll('-', '_'),
     remaining_percent: remaining === null ? (used === null ? null : clamp(100 - used)) : clamp(remaining),
     observed_at_ms: timestamp(raw.observed_at_ms),
-    quota_observed_at_ms: timestamp(raw.field_sources?.quota?.observed_at_ms ?? raw.observed_at_ms),
+    quota_observed_at_ms: timestamp(raw.field_sources?.quota?.observed_at_ms) ?? timestamp(raw.observed_at_ms),
     cycle_start_ms: timestamp(currentCycle?.actual_start_ms ?? raw.cycle_start_ms),
     cycle_end_ms: timestamp(currentCycle?.scheduled_end_ms ?? raw.cycle_end_ms),
     duration_seconds: nonnegative(currentCycle?.duration_seconds ?? raw.duration_seconds),
@@ -80,11 +81,47 @@ function codexSignalSources(file) {
   const sources = [];
   if (file.quota && typeof file.quota === 'object') sources.push(file.quota);
   if (file.model_quotas && typeof file.model_quotas === 'object') {
-    for (const entry of Object.values(file.model_quotas)) {
+    for (const [model, entry] of Object.entries(file.model_quotas)) {
+      if (model.toLowerCase().includes('spark')) continue;
       if (entry && typeof entry === 'object') sources.push(entry);
     }
   }
   return sources;
+}
+// CPAMP Accounts uses monitoring header snapshots, whose timestamp is the quota
+// observation time. auth-files.observed_at is a later credential update time.
+export function withHeaderQuota(file, headers = [], nowMs = Date.now()) {
+  if (String(file.provider || file.type).toLowerCase() !== 'codex') return file;
+  const index = String(file.auth_index ?? '').trim().toLowerCase();
+  const name = String(file.name ?? '').trim().toLowerCase();
+  const matching = headers.filter(h => name && String(h.auth_file_snapshot ?? '').trim().toLowerCase() === name &&
+    (!index || String(h.auth_index ?? '').trim().toLowerCase() === index));
+  matching.sort((a, b) => (timestamp(b.timestamp_ms) ?? 0) - (timestamp(a.timestamp_ms) ?? 0));
+  const h = matching[0];
+  if (!h) return file;
+  const q = h.response_metadata?.quota;
+  const model = String(h.resolved_model || h.analytics_model || h.requested_model || h.model || '').trim().toLowerCase();
+  // Never promote model-specific or unidentified request quota to account quota.
+  if (!q || !model || model.includes('spark')) return { ...file, quota: null, model_quotas: null };
+  const signals = {};
+  const ends = [];
+  for (const [key, prefix] of [['primary', 'Primary'], ['secondary', 'Secondary']]) {
+    const w = q[key];
+    if (!w) continue;
+    const minutes = number(w.window_minutes);
+    const end = timestamp(w.reset_at_ms) ?? (number(w.reset_after_seconds) > 0 && timestamp(h.timestamp_ms)
+      ? timestamp(h.timestamp_ms) + number(w.reset_after_seconds) * 1000 : null);
+    if (minutes === 0 && !end) continue;
+    if (number(w.used_percent) === null && !end && !(minutes > 0)) continue;
+    ends.push(end);
+    signals[`X-Codex-${prefix}-Used-Percent`] = w.used_percent;
+    signals[`X-Codex-${prefix}-Reset-At`] = end;
+    if (minutes > 0) signals[`X-Codex-${prefix}-Window-Minutes`] = minutes;
+  }
+  // Expired observations remain available via CPAMP's persisted snapshot query.
+  if (ends.length && ends.every(end => end && end <= nowMs)) return { ...file, quota: null, model_quotas: null };
+  signals['X-Codex-Plan-Type'] = q.plan_type;
+  return { ...file, quota: { observed_at: h.timestamp_ms, signals }, model_quotas: null };
 }
 export function mergeWindows(file, snapshots = []) {
   const codex = String(file.provider || file.type).toLowerCase() === 'codex';
@@ -94,26 +131,39 @@ export function mergeWindows(file, snapshots = []) {
     const key = canonicalWindow(w, codex);
     const old = merged.get(key);
     if (!old) { merged.set(key, w); return; }
-    // An invalid/missing percentage must not erase the latest useful observation.
+    // Quota and lifecycle metadata have separate observation clocks in CPAMP.
+    // A metadata refresh must not make an older percentage look current.
     const newer = (w.observed_at_ms ?? 0) >= (old.observed_at_ms ?? 0);
-    if ((w.remaining_percent !== null && (newer || old.remaining_percent === null)) || (old.remaining_percent === null && newer)) {
-      const sameCycle = w.cycle_end_ms && w.cycle_end_ms === old.cycle_end_ms;
-      const metadata = sameCycle ? old : {};
-      merged.set(key, { ...metadata, ...w, current_cycle: w.current_cycle ?? metadata.current_cycle,
-        previous_cycle: w.previous_cycle ?? metadata.previous_cycle,
-        cycle_start_ms: sameCycle && old.current_cycle ? old.cycle_start_ms ?? w.cycle_start_ms : w.cycle_start_ms,
-        cycle_end_ms: w.cycle_end_ms ?? old.cycle_end_ms });
+    const differentCycle = Boolean(w.cycle_end_ms && old.cycle_end_ms &&
+      Math.abs(w.cycle_end_ms - old.cycle_end_ms) > (codex ? 60000 : 0));
+    if (differentCycle) {
+      if (newer) merged.set(key, w);
+      return;
     }
+    const meta = newer ? w : old;
+    const hasQuota = x => x.used_percent !== null || x.remaining_percent !== null;
+    const quota = hasQuota(w) && (!hasQuota(old) ||
+      (w.quota_observed_at_ms ?? 0) >= (old.quota_observed_at_ms ?? 0)) ? w : old;
+    // Header reset timestamps jitter. Keep CPAMP's actual cycle start/end instead
+    // of reconstructing the billing range from a rounded response header.
+    const lifecycle = w.current_cycle ? w : old.current_cycle ? old : null;
+    merged.set(key, { ...meta,
+      ...(lifecycle ? { current_cycle: lifecycle.current_cycle, previous_cycle: lifecycle.previous_cycle,
+        availability: lifecycle.availability, cycle_start_ms: lifecycle.cycle_start_ms,
+        cycle_end_ms: lifecycle.cycle_end_ms, duration_seconds: lifecycle.duration_seconds } : {}),
+      used_percent: quota.used_percent, remaining_percent: quota.remaining_percent,
+      quota_observed_at_ms: quota.quota_observed_at_ms,
+    });
   };
-  for (const w of asArray(snapshots)) put(w, 'snapshot');
   if (codex) {
     for (const q of codexSignalSources(file)) {
       const signals = q.signals || {};
       for (const [prefix, defaultId, defaultKind, minutes] of [['Primary', 'five-hour', 'five_hour', 300], ['Secondary', 'weekly', 'weekly', 10080]]) {
         const used = number(signals[`X-Codex-${prefix}-Used-Percent`]);
-        if (used === null) continue;
         const end = timestamp(signals[`X-Codex-${prefix}-Reset-At`]);
         const duration = number(signals[`X-Codex-${prefix}-Window-Minutes`]);
+        if (used === null && !end && !(duration > 0)) continue;
+        if (used === 0 && !end && !(duration > 0)) continue;
         // Primary/Secondary describe header positions; a weekly-only plan puts its week in Primary.
         if (duration !== null && duration <= 0) continue;
         const seconds = (duration > 0 ? duration : minutes) * 60;
@@ -124,6 +174,7 @@ export function mergeWindows(file, snapshots = []) {
       }
     }
   }
+  for (const w of asArray(snapshots)) put(w, 'snapshot');
   return [...merged.entries()].map(([key, w]) => ({ ...w, canonical_id: key }));
 }
 export function selectCardWindows(provider, windows) {
@@ -227,9 +278,10 @@ export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'htt
     if (!Array.isArray(filesResponse.files)) throw new Error('Invalid auth-files response');
     const files = filesResponse.files;
     const warnings = [];
-    const [snapshots, history] = await Promise.allSettled([
+    const [snapshots, history, headers] = await Promise.allSettled([
       request('snapshots', key, { accounts: files.map(f => ({ row_key: f.name, provider: f.provider, account: accountBase(f) })), now_ms: fetched, include_inactive: false }),
       request('history', key, { accounts: files.map(f => ({ row_key: f.name, ...accountBase(f) })) }),
+      request('headers', key),
     ]);
     function items(result, code) {
       if (result.status === 'fulfilled' && Array.isArray(result.value.items)) return result.value.items;
@@ -237,7 +289,11 @@ export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'htt
     }
     const snapshotMap = new Map(items(snapshots, 'quota_snapshots_unavailable').map(x => [x.row_key, x.windows]));
     const historyMap = new Map(items(history, 'account_history_unavailable').map(x => [x.row_key, x]));
-    const records = files.map(f => ({ f, windows: selectCardWindows(f.provider || f.type, mergeWindows(f, snapshotMap.get(f.name))) }));
+    const headerItems = items(headers, 'quota_headers_unavailable');
+    const records = files.map(raw => {
+      const f = withHeaderQuota(raw, headerItems, fetched);
+      return { f, windows: selectCardWindows(f.provider || f.type, mergeWindows(f, snapshotMap.get(f.name))) };
+    });
     const usageWindows = [];
     for (const { f, windows } of records) for (const w of windows) {
       const scope = windowScope(w);

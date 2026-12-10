@@ -6,6 +6,7 @@ import { resetLabel } from '../public/format.mjs';
 const NOW = Date.parse('2026-12-05T02:00:00Z');
 const SECRET = 'admin-secret-never-return';
 const paths = {
+  headers: '/v0/management/monitoring/header-snapshots',
   files: '/v0/management/auth-files', snapshots: '/v0/management/quota-snapshots/query',
   history: '/v0/management/monitoring/account-history', usage: '/v0/management/monitoring/account-window-usage',
 };
@@ -24,7 +25,7 @@ function harness({ files = [file()], fail = new Set(), ttlMs = 5000, custom } = 
   const fetchImpl = async (url, options) => {
     assert.equal(url.origin, 'http://127.0.0.1:18317');
     assert.ok(Object.values(paths).includes(url.pathname), `Unexpected upstream endpoint ${url.pathname}`);
-    assert.equal(options.method, url.pathname === paths.files ? 'GET' : 'POST');
+    assert.equal(options.method, [paths.files, paths.headers].includes(url.pathname) ? 'GET' : 'POST');
     assert.equal(options.redirect, 'error');
     assert.equal(options.headers.Authorization, `Bearer ${SECRET}`);
     const body = options.body ? JSON.parse(options.body) : null;
@@ -32,6 +33,7 @@ function harness({ files = [file()], fail = new Set(), ttlMs = 5000, custom } = 
     if (fail.has(url.pathname)) throw new Error(`${SECRET} OAUTH_SECRET private upstream error`);
     let result;
     if (url.pathname === paths.files) result = { files };
+    else if (url.pathname === paths.headers) result = { items: [] };
     else if (url.pathname === paths.snapshots) result = { items: files.map(f => ({ row_key: f.name, windows: [snapshot('five-hour'), snapshot('weekly', { cycle_end_ms: NOW - 1 })] })) };
     else if (url.pathname === paths.history) result = { items: files.map(f => ({ row_key: f.name, matched: true, total_requests: 200, success_calls: 191, failure_calls: 9, total_tokens: 14100, total_cost: 0.01, success_rate: 0.955, oauth_token: 'OAUTH_SECRET' })) };
     else result = { items: body.windows.map(w => ({ request_key: w.request_key, row_key: w.row_key, matched: true, total_requests: 2, total_tokens: 13900, total_cost: 0.01, success_rate: 1 })) };
@@ -112,12 +114,12 @@ test('whitelisted JSON contains masked identifiers, accurate usage, and no secre
 test('TTL cache and singleflight deduplicate concurrent reads and refresh on expiry or forceFresh after cooldown', async () => {
   const h = harness();
   const results = await Promise.all(Array.from({ length: 25 }, () => h.client.getQuotas()));
-  assert.equal(h.calls.length, 4);
+  assert.equal(h.calls.length, 5);
   assert.ok(results.every(x => x === results[0]));
-  h.advance(300); await h.client.getQuotas({ forceFresh: true }); assert.equal(h.calls.length, 4);
-  h.advance(300); await h.client.getQuotas({ forceFresh: true }); assert.equal(h.calls.length, 8);
-  h.advance(4999); await h.client.getQuotas(); assert.equal(h.calls.length, 8);
-  h.advance(1); await Promise.all([h.client.getQuotas(), h.client.getQuotas()]); assert.equal(h.calls.length, 12);
+  h.advance(300); await h.client.getQuotas({ forceFresh: true }); assert.equal(h.calls.length, 5);
+  h.advance(300); await h.client.getQuotas({ forceFresh: true }); assert.equal(h.calls.length, 10);
+  h.advance(4999); await h.client.getQuotas(); assert.equal(h.calls.length, 10);
+  h.advance(1); await Promise.all([h.client.getQuotas(), h.client.getQuotas()]); assert.equal(h.calls.length, 15);
 });
 test('scoped CPAMP cycle usage flows to public dollar amounts without duplicate weekly/5h headers', async () => {
   const f = file();
@@ -207,7 +209,7 @@ test('20-bucket auth status takes precedence; history event fallback handles boo
   assert.ok(!JSON.stringify(b).includes('PRIVATE_TRACE'));
 });
 test('each optional source can fail independently without losing credential cards or leaking errors', async () => {
-  for (const path of [paths.snapshots, paths.history, paths.usage]) {
+  for (const path of [paths.snapshots, paths.history, paths.usage, paths.headers]) {
     const h = harness({ fail: new Set([path]) });
     const data = await h.client.getQuotas();
     assert.equal(data.accounts.length, 1); assert.equal(data.upstream_ok, false);
@@ -231,13 +233,13 @@ test('upstream failure retains prior data and original fetch time; cold failure 
 });
 test('empty accounts, invalid cycles, and non-Codex windows are handled without invalid usage queries', async () => {
   const empty = harness({ files: [] }); assert.deepEqual((await empty.client.getQuotas()).accounts, []);
-  assert.equal(empty.calls.length, 3);
+  assert.equal(empty.calls.length, 4);
   const f = file(); f.provider = 'claude'; f.quota = {};
   const h = harness({ files: [f], custom: (path, result) => path === paths.snapshots ? { items: [{ row_key: f.name, windows: [snapshot('daily', { window_kind: 'daily', cycle_start_ms: NOW, cycle_end_ms: NOW - 1 }), snapshot('weekly', { cycle_start_ms: null, cycle_end_ms: null })] }] } : result });
   const data = await h.client.getQuotas();
   assert.equal(data.accounts[0].provider, 'claude'); assert.equal(data.accounts[0].windows.length, 2);
   assert.ok(data.accounts[0].windows.every(w => w.usage === null));
-  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls.length, 4);
 });
 test('upstream redirects, invalid JSON and missing keys fail closed without exposing their contents', async () => {
   for (const options of [

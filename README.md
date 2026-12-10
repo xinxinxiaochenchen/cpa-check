@@ -52,12 +52,13 @@ cpa-check 不需要读取 CPA 的配置、凭证目录或数据库。**仅部署
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/v0/management/auth-files` | 凭证与最新额度信号 |
+| GET | `/v0/management/auth-files` | 凭证与状态 |
+| GET | `/v0/management/monitoring/header-snapshots` | CPAMP 账号面板使用的额度观测 |
 | POST | `/v0/management/quota-snapshots/query` | 已保存的额度窗口 |
 | POST | `/v0/management/monitoring/account-history` | 历史统计 |
 | POST | `/v0/management/monitoring/account-window-usage` | 周期用量与费用 |
 
-三个 POST 都是只读查询。安装器启动前检查当前账号使用到的接口；旧版 CPAMP 缺少这些接口时，请先升级 CPAMP。不同版本没有保存新额度记录时，看板也无法凭空生成额度：过期窗口显示“历史记录”，保留 CPAMP 最后观测值。
+三个 POST 都是只读查询。百分比按额度字段的观测时间合并，美元用量使用 CPAMP 保存的实际周期边界；响应头时间的微小偏差不会重新推算周期起点。安装器启动前检查当前账号使用到的接口；旧版 CPAMP 缺少这些接口时，请先升级 CPAMP。不同版本没有保存新额度记录时，看板也无法凭空生成额度：过期窗口显示“历史记录”，保留 CPAMP 最后观测值。
 
 ## 手动 Docker Compose 部署
 

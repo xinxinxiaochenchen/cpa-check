@@ -7,7 +7,7 @@ try {
     process.exitCode = 1;
   } else if (!data.upstream_ok) {
     console.error(`CPAMP connected but required queries failed: ${data.warnings.join(', ')}.`);
-    console.error('Use a CPAMP version with auth-files, quota-snapshots/query, monitoring/account-history and monitoring/account-window-usage APIs.');
+    console.error('Use a CPAMP version with auth-files, quota-snapshots/query, monitoring/header-snapshots, monitoring/account-history and monitoring/account-window-usage APIs.');
     process.exitCode = 1;
   } else {
     console.log(`CPAMP ready: ${data.accounts.length} credentials, ${data.accounts.reduce((n, a) => n + a.windows.length, 0)} quota windows.`);

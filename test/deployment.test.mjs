@@ -26,7 +26,7 @@ test('a custom CPAMP origin and server-side environment key work without the def
     } });
   const data = await client.getQuotas();
   assert.equal(data.upstream_ok, true);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.ok(calls.every(url => url.startsWith('http://cpamp.internal:29317/')));
   assert.ok(!JSON.stringify(data).includes(key));
 });
@@ -43,7 +43,7 @@ test('an explicit key file has precedence and is reread when CPAMP rotates it', 
   await client.getQuotas();
   await writeFile(keyFile, 'new-fixture-key\n');
   await client.getQuotas();
-  assert.deepEqual(seen, [...Array(3).fill('Bearer old-fixture-key'), ...Array(3).fill('Bearer new-fixture-key')]);
+  assert.deepEqual(seen, [...Array(4).fill('Bearer old-fixture-key'), ...Array(4).fill('Bearer new-fixture-key')]);
 });
 
 test('timeout configuration rejects nonfinite, out-of-range and fractional values', () => {
