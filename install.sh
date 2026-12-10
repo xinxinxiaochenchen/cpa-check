@@ -4,7 +4,10 @@ umask 077
 
 REPO="${CPA_CHECK_REPO:-xinxinxiaochenchen/cpa-check}"
 REF="${CPA_CHECK_REF:-main}"
-INSTALL_DIR="${CPA_CHECK_INSTALL_DIR:-/opt/cpa-check}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_INSTALL_DIR=/opt/cpa-check
+if [[ -f "$SCRIPT_DIR/.cpa-check-install" ]]; then DEFAULT_INSTALL_DIR="$SCRIPT_DIR"; fi
+INSTALL_DIR="${CPA_CHECK_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 SOURCE_DIR=''
 CONFIG_ARGS=()
 usage() {
@@ -67,8 +70,8 @@ cleanup() {
 trap cleanup EXIT
 if [[ -n "$SOURCE_DIR" ]]; then
   SOURCE_DIR="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$SOURCE_DIR")"
-elif [[ -f "$(dirname "${BASH_SOURCE[0]}")/server.mjs" && ! -f "$(dirname "${BASH_SOURCE[0]}")/.cpa-check-install" ]]; then
-  SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+elif [[ -f "$SCRIPT_DIR/server.mjs" && ! -f "$SCRIPT_DIR/.cpa-check-install" ]]; then
+  SOURCE_DIR="$SCRIPT_DIR"
 else
   command -v curl >/dev/null || die 'Install curl first'
   printf 'Downloading %s (%s)...\n' "$REPO" "$REF"

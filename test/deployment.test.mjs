@@ -113,3 +113,24 @@ test('installer rejects invalid URLs, ports and missing key files before contain
     assert.throws(() => python('configure.py', [...base, ...options]));
   }
 });
+
+test('running the installed updater keeps a custom installation directory', async t => {
+  const dir = await fixture(t), custom = join(dir, 'custom-install'), bin = join(dir, 'bin');
+  await mkdir(custom); await mkdir(bin);
+  await writeFile(join(custom, '.cpa-check-install'), '');
+  await writeFile(join(custom, 'install.sh'), await readFile(join(root, 'install.sh')));
+  await writeFile(join(bin, 'docker'), '#!/bin/sh\nexit 0\n');
+  await chmod(join(bin, 'docker'), 0o755);
+  // The source check intentionally fails, after directory selection but before any app files change.
+  try {
+    execFileSync('bash', [join(custom, 'install.sh'), '--source', join(dir, 'nonexistent')], {
+      env: { ...process.env, PATH: bin + ':' + process.env.PATH, CPA_CHECK_INSTALL_DIR: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    assert.fail('The invalid source should fail');
+  } catch (error) {
+    assert.match(String(error.stderr), /Invalid cpa-check source directory/);
+    assert.doesNotMatch(String(error.stderr), /Installation directory is not an existing/);
+  }
+  assert.equal((await stat(join(custom, '.cpa-check-install'))).isFile(), true);
+});
