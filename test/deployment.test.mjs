@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, chmod, stat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createCpampClient } from '../cpamp-client.mjs';
 
@@ -133,4 +135,25 @@ test('running the installed updater keeps a custom installation directory', asyn
     assert.doesNotMatch(String(error.stderr), /Installation directory is not an existing/);
   }
   assert.equal((await stat(join(custom, '.cpa-check-install'))).isFile(), true);
+});
+
+
+test('installer preflight permits an expired provider credential but rejects missing CPAMP storage APIs', async t => {
+  let failStorage = false;
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url.endsWith('auth-files')) res.end(JSON.stringify({ files: [{ name: 'fixture.json', provider: 'codex', auth_index: 'fixture', disabled: true }] }));
+    else if (req.url.endsWith('api-call')) res.end(JSON.stringify({ status_code: 401, body: '{}' }));
+    else if (failStorage && req.url.endsWith('/query')) { res.statusCode = 404; res.end('{}'); }
+    else res.end(JSON.stringify({ items: [] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const env = { ...process.env, CPAMP_BASE_URL: `http://127.0.0.1:${server.address().port}`, CPAMP_ADMIN_KEY: 'fixture-key', CPAMP_ADMIN_KEY_FILE: '' };
+  const run = () => promisify(execFile)(process.execPath, [join(root, 'scripts/check.mjs')], { env });
+  const result = await run();
+  assert.match(result.stdout, /CPAMP ready/);
+  assert.match(result.stderr, /Some provider quotas are unavailable/);
+  failStorage = true;
+  await assert.rejects(run, e => e.code === 1 && /required queries failed/.test(e.stderr));
 });

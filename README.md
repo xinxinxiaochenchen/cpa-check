@@ -45,7 +45,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xinxinxiaochenchen/cpa-check
 ## 与 CPA / CPAMP 的连接关系
 
 ```text
-浏览器 → cpa-check → CPAMP 管理接口 → CPAMP 已采集的 CPA 凭证、额度与用量
+浏览器 → cpa-check → CPAMP 管理接口 → 凭证、额度观测、周期用量
+                                  → CPA 代理 GET 查询 Codex 当前额度
 ```
 
 cpa-check 不需要读取 CPA 的配置、凭证目录或数据库。**仅部署 CPA、没有 CPAMP 时不能使用这个看板。** CPAMP 必须提供以下接口：
@@ -54,11 +55,16 @@ cpa-check 不需要读取 CPA 的配置、凭证目录或数据库。**仅部署
 | --- | --- | --- |
 | GET | `/v0/management/auth-files` | 凭证与状态 |
 | GET | `/v0/management/monitoring/header-snapshots` | CPAMP 账号面板使用的额度观测 |
+| POST | `/v0/management/api-call` | 固定代理 GET Codex 当前额度（包含禁用账号） |
 | POST | `/v0/management/quota-snapshots/query` | 已保存的额度窗口 |
 | POST | `/v0/management/monitoring/account-history` | 历史统计 |
 | POST | `/v0/management/monitoring/account-window-usage` | 周期用量与费用 |
 
-三个 POST 都是只读查询。百分比按额度字段的观测时间合并，美元用量使用 CPAMP 保存的实际周期边界；响应头时间的微小偏差不会重新推算周期起点。安装器启动前检查当前账号使用到的接口；旧版 CPAMP 缺少这些接口时，请先升级 CPAMP。不同版本没有保存新额度记录时，看板也无法凭空生成额度：过期窗口显示“历史记录”，保留 CPAMP 最后观测值。
+所有 POST 都用于只读查询。`api-call` 的目标固定为 `GET https://chatgpt.com/backend-api/wham/usage`，与 CPAMP 账号额度刷新一致；不会发送模型推理、启用账号或消耗重置次数。禁用账号也查询额度，但不计入顶部可用额度汇总。
+
+当前额度查询按凭证缓存 5 秒，最多并发 4 个；失败后退避 30 秒并标记历史数据，避免把旧记录当成最新额度。多个访问者共享查询缓存，关闭页面后不会后台持续查询。百分比按额度字段的观测时间合并，美元统计使用对应当前周期的用量；同周期存在可靠历史边界时沿用 CPAMP 保存的实际周期起点。没有当前额度时才回退到历史记录。
+
+安装器检查 CPAMP 存储查询接口；个别账号额度查询失败不会阻止部署，页面会提示部分额度不可用。旧版 CPAMP 缺少存储查询接口时，请先升级 CPAMP。
 
 ## 手动 Docker Compose 部署
 

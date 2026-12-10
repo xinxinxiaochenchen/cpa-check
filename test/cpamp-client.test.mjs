@@ -40,7 +40,7 @@ function harness({ files = [file()], fail = new Set(), ttlMs = 5000, custom } = 
     if (custom) result = custom(url.pathname, result, body);
     return { ok: true, json: async () => result };
   };
-  return { calls, fail, client: createCpampClient({ fetchImpl, readKey: async () => SECRET, now: () => time, ttlMs }), advance: ms => { time += ms; } };
+  return { calls, fail, client: createCpampClient({ queryLiveQuota: false, fetchImpl, readKey: async () => SECRET, now: () => time, ttlMs }), advance: ms => { time += ms; } };
 }
 
 test('server-side masks known, short, path-like and non-email identifiers', () => {

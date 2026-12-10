@@ -5,6 +5,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 const ENDPOINTS = Object.freeze({
   files: ['GET', '/v0/management/auth-files'],
   headers: ['GET', '/v0/management/monitoring/header-snapshots'],
+  codexUsage: ['POST', '/v0/management/api-call'],
   snapshots: ['POST', '/v0/management/quota-snapshots/query'],
   history: ['POST', '/v0/management/monitoring/account-history'],
   usage: ['POST', '/v0/management/monitoring/account-window-usage'],
@@ -123,7 +124,34 @@ export function withHeaderQuota(file, headers = [], nowMs = Date.now()) {
   signals['X-Codex-Plan-Type'] = q.plan_type;
   return { ...file, quota: { observed_at: h.timestamp_ms, signals }, model_quotas: null };
 }
-export function mergeWindows(file, snapshots = []) {
+// Same read-only provider request as CPAMP's account quota refresh. The proxy
+// target/method are constants; no browser input or credential token is forwarded.
+export function codexUsageWindows(payload, observedAt) {
+  const rate = payload?.rate_limit ?? payload?.rateLimit;
+  if (!rate || typeof rate !== 'object') throw new Error('Invalid Codex quota response');
+  const windows = [];
+  for (const [key, alias, fallback] of [['primary_window', 'primaryWindow', 18000], ['secondary_window', 'secondaryWindow', 604800]]) {
+    const raw = rate[key] ?? rate[alias];
+    if (!raw) continue;
+    const duration = number(raw.limit_window_seconds ?? raw.limitWindowSeconds);
+    if (duration !== null && duration <= 0) continue;
+    const seconds = duration ?? fallback;
+    const used = number(raw.used_percent ?? raw.usedPercent);
+    const resetAfter = number(raw.reset_after_seconds ?? raw.resetAfterSeconds);
+    const end = timestamp(raw.reset_at ?? raw.resetAt) ??
+      (resetAfter !== null && resetAfter > 0 ? observedAt + resetAfter * 1000 : null);
+    if (used === null && !end) continue;
+    const id = seconds === 18000 ? 'five-hour' : seconds === 604800 ? 'weekly' :
+      seconds >= 2419200 && seconds <= 2678400 ? 'monthly' : `window-${seconds}s`;
+    windows.push({ provider_window_id: id, window_kind: id === 'five-hour' ? 'five_hour' : id,
+      window_mode: 'fixed', model_scope_kind: 'family', model_scope_key: 'codex_main',
+      observed_at_ms: observedAt, used_percent: used, remaining_percent: used === null ? null : clamp(100 - used),
+      cycle_end_ms: end, cycle_start_ms: end ? end - seconds * 1000 : null,
+      duration_seconds: seconds, stale: false, plan_type: payload.plan_type ?? payload.planType });
+  }
+  return windows;
+}
+export function mergeWindows(file, snapshots = [], activeWindows = null) {
   const codex = String(file.provider || file.type).toLowerCase() === 'codex';
   const merged = new Map();
   const put = (raw, source) => {
@@ -175,6 +203,15 @@ export function mergeWindows(file, snapshots = []) {
     }
   }
   for (const w of asArray(snapshots)) put(w, 'snapshot');
+  if (activeWindows !== null) {
+    const inventory = new Set(activeWindows.map(w => canonicalWindow(w, codex)));
+    // A successful current inventory may remove a former 5h/week window.
+    for (const [key, w] of merged) {
+      const scope = windowScope(w);
+      if ((scope.kind === 'all' || scope.kind === 'family' && scope.key === 'codex_main') && !inventory.has(key)) merged.delete(key);
+    }
+    for (const w of activeWindows) put(w, 'api');
+  }
   return [...merged.entries()].map(([key, w]) => ({ ...w, canonical_id: key }));
 }
 export function selectCardWindows(provider, windows) {
@@ -252,11 +289,13 @@ function statusOf(f) {
   if (asArray(f.cooldowns).length) return 'cooldown';
   return ['active', 'ready', 'ok'].includes(f.status) ? 'available' : 'unavailable';
 }
-export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'http://127.0.0.1:18317', adminKey = process.env.CPAMP_ADMIN_KEY || '', keyFile = process.env.CPAMP_ADMIN_KEY_FILE || (adminKey ? null : '/var/lib/docker/volumes/cpa-manager-data/_data/admin.key'), ttlMs = Number(process.env.CACHE_TTL_MS ?? 1500), freshCooldownMs = 500, fetchImpl = fetch, readKey = () => keyFile ? readFile(keyFile, 'utf8') : adminKey, now = Date.now, timeoutMs = Number(process.env.CPAMP_TIMEOUT_MS ?? 8000) } = {}) {
+export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'http://127.0.0.1:18317', adminKey = process.env.CPAMP_ADMIN_KEY || '', keyFile = process.env.CPAMP_ADMIN_KEY_FILE || (adminKey ? null : '/var/lib/docker/volumes/cpa-manager-data/_data/admin.key'), ttlMs = Number(process.env.CACHE_TTL_MS ?? 1500), freshCooldownMs = 500, queryLiveQuota = true, liveQuotaTtlMs = 5000, fetchImpl = fetch, readKey = () => keyFile ? readFile(keyFile, 'utf8') : adminKey, now = Date.now, timeoutMs = Number(process.env.CPAMP_TIMEOUT_MS ?? 8000) } = {}) {
   const base = new URL(baseUrl);
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || base.pathname !== '/') throw new Error('Invalid CPAMP_BASE_URL');
   if (!Number.isFinite(ttlMs) || ttlMs < 0) throw new Error('Invalid CACHE_TTL_MS');
   if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120000) throw new Error('Invalid CPAMP_TIMEOUT_MS');
+  if (!Number.isFinite(liveQuotaTtlMs) || liveQuotaTtlMs < 1000) throw new Error('Invalid live quota interval');
+  const liveCache = new Map();
   const salt = randomBytes(32);
   const opaque = value => createHmac('sha256', salt).update(String(value)).digest('hex').slice(0, 20);
   let cache, lastLoadedAt = 0, expiresAt = 0, pending;
@@ -270,6 +309,42 @@ export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'htt
     if (!response.ok) throw new Error('Upstream read failed');
     return response.json();
   }
+  async function currentCodexQuotas(files, key) {
+    const results = new Map();
+    if (!queryLiveQuota) return results;
+    const candidates = files.filter(f => String(f.provider || f.type).toLowerCase() === 'codex' && f.auth_index);
+    const identities = new Set(candidates.map(f => opaque(`${f.name}:${f.auth_index}:${f.id_token?.chatgpt_account_id || ''}`)));
+    for (const id of liveCache.keys()) if (!identities.has(id)) liveCache.delete(id);
+    let cursor = 0;
+    await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => {
+      while (cursor < candidates.length) {
+        const f = candidates[cursor++];
+        const id = opaque(`${f.name}:${f.auth_index}:${f.id_token?.chatgpt_account_id || ''}`);
+        let cached = liveCache.get(id);
+        if (!cached || now() >= cached.nextAt) {
+          try {
+            const accountId = typeof f.id_token?.chatgpt_account_id === 'string' ? f.id_token.chatgpt_account_id : '';
+            const response = await request('codexUsage', key, {
+              authIndex: String(f.auth_index), method: 'GET', url: 'https://chatgpt.com/backend-api/wham/usage',
+              header: { Authorization: 'Bearer $TOKEN$', 'Content-Type': 'application/json',
+                'User-Agent': 'codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)',
+                ...(accountId ? { 'Chatgpt-Account-Id': accountId } : {}) },
+            });
+            const status = number(response.status_code ?? response.statusCode);
+            if (status === null || status < 200 || status >= 300) throw new Error('Codex quota unavailable');
+            const payload = typeof response.body === 'string' ? JSON.parse(response.body) : response.body;
+            const windows = codexUsageWindows(payload, now());
+            cached = { windows, failed: false, nextAt: now() + liveQuotaTtlMs };
+          } catch {
+            cached = { windows: cached?.windows ?? null, failed: true, nextAt: now() + Math.max(30000, liveQuotaTtlMs) };
+          }
+          liveCache.set(id, cached);
+        }
+        results.set(f.name, cached);
+      }
+    }));
+    return results;
+  }
   async function load() {
     const fetched = now();
     const key = String(await readKey()).trim();
@@ -278,10 +353,11 @@ export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'htt
     if (!Array.isArray(filesResponse.files)) throw new Error('Invalid auth-files response');
     const files = filesResponse.files;
     const warnings = [];
-    const [snapshots, history, headers] = await Promise.allSettled([
+    const [snapshots, history, headers, active] = await Promise.allSettled([
       request('snapshots', key, { accounts: files.map(f => ({ row_key: f.name, provider: f.provider, account: accountBase(f) })), now_ms: fetched, include_inactive: false }),
       request('history', key, { accounts: files.map(f => ({ row_key: f.name, ...accountBase(f) })) }),
       request('headers', key),
+      currentCodexQuotas(files, key),
     ]);
     function items(result, code) {
       if (result.status === 'fulfilled' && Array.isArray(result.value.items)) return result.value.items;
@@ -290,9 +366,14 @@ export function createCpampClient({ baseUrl = process.env.CPAMP_BASE_URL || 'htt
     const snapshotMap = new Map(items(snapshots, 'quota_snapshots_unavailable').map(x => [x.row_key, x.windows]));
     const historyMap = new Map(items(history, 'account_history_unavailable').map(x => [x.row_key, x]));
     const headerItems = items(headers, 'quota_headers_unavailable');
+    const activeMap = active.status === 'fulfilled' ? active.value : new Map();
+    if (active.status === 'rejected' || [...activeMap.values()].some(v => v.failed)) warnings.push('quota_live_unavailable');
     const records = files.map(raw => {
       const f = withHeaderQuota(raw, headerItems, fetched);
-      return { f, windows: selectCardWindows(f.provider || f.type, mergeWindows(f, snapshotMap.get(f.name))) };
+      const current = activeMap.get(f.name);
+      const windows = selectCardWindows(f.provider || f.type, mergeWindows(f, snapshotMap.get(f.name), current?.windows ?? null));
+      if (current?.failed) for (const w of windows) w.stale = true;
+      return { f, windows };
     });
     const usageWindows = [];
     for (const { f, windows } of records) for (const w of windows) {

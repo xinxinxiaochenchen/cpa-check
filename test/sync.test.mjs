@@ -67,7 +67,7 @@ test('CPAMP lifecycle survives 49-second header drift and controls queried dolla
   let used = 20;
   const actualStart = END - 18000000 - 2000;
   const queries = [];
-  const client = createCpampClient({ now: () => NOW + 1000, ttlMs: 0, readKey: async () => 'fixture-key',
+  const client = createCpampClient({ queryLiveQuota: false, now: () => NOW + 1000, ttlMs: 0, readKey: async () => 'fixture-key',
     fetchImpl: async (url, options) => {
       let value;
       if (url.pathname.endsWith('auth-files')) value = { files: [file] };
